@@ -3,6 +3,8 @@ pragma solidity ^0.8.24;
 
 import "@openzeppelin/contracts/access/AccessControl.sol";
 
+error RoleManagementMustUseActorFunctions();
+
 /// @title PharmaChain - pharmaceutical anti-counterfeit registry (university mini-project)
 /// @notice Medicine batches and serial numbers are registered on-chain, ownership moves
 ///         manufacturer -> distributor -> pharmacy in two steps, the administrator can recall a batch,
@@ -72,6 +74,13 @@ contract PharmaChain is AccessControl {
     event SerialsRegistered(string batchId, uint256 added, uint256 total);
     event TransferProposed(string batchId, address indexed from, address indexed to);
     event TransferConfirmed(string batchId, address indexed from, address indexed to);
+    event TransferCancelled(string batchId, address indexed from, address indexed to, address indexed cancelledBy);
+    event TransferCancelledByRecall(
+        string batchId,
+        address indexed from,
+        address indexed to,
+        address indexed recalledBy
+    );
     event BatchRecalled(string batchId, string reason);
 
     constructor() {
@@ -85,6 +94,7 @@ contract PharmaChain is AccessControl {
         onlyRole(DEFAULT_ADMIN_ROLE)
     {
         require(actor != address(0), "Invalid address");
+        require(!hasRole(DEFAULT_ADMIN_ROLE, actor), "Administrator cannot be an actor");
         require(
             role == MANUFACTURER_ROLE || role == DISTRIBUTOR_ROLE || role == PHARMACY_ROLE,
             "Invalid role"
@@ -104,6 +114,19 @@ contract PharmaChain is AccessControl {
         _revokeRole(role, actor);
         delete actorName[actor];
         emit ActorRevoked(actor, role);
+    }
+
+    /// @dev Actor roles must use authorizeActor/revokeActor to preserve role and name invariants.
+    function grantRole(bytes32, address) public pure override {
+        revert RoleManagementMustUseActorFunctions();
+    }
+
+    function revokeRole(bytes32, address) public pure override {
+        revert RoleManagementMustUseActorFunctions();
+    }
+
+    function renounceRole(bytes32, address) public pure override {
+        revert RoleManagementMustUseActorFunctions();
     }
 
     /// @notice Helper for the front-end: 0 none, 1 admin, 2 manufacturer, 3 distributor, 4 pharmacy.
@@ -131,6 +154,10 @@ contract PharmaChain is AccessControl {
         require(_validText(medicineName, MAX_TEXT_LENGTH), "Invalid medicine name");
         require(_validText(dosage, MAX_TEXT_LENGTH), "Invalid dosage");
         require(quantity > 0, "Quantity must be above 0");
+        require(
+            manufacturingDate % 1 days == 0 && expiryDate % 1 days == 0,
+            "Dates must be UTC midnight"
+        );
         require(manufacturingDate <= block.timestamp, "Manufacturing date is in the future");
         require(expiryDate > manufacturingDate, "Expiry must be after manufacturing");
 
@@ -166,7 +193,11 @@ contract PharmaChain is AccessControl {
         b.status = BatchStatus.RECALLED;
         b.recallReason = reason;
         b.recalledAt = uint64(block.timestamp);
-        delete pending[batchId]; // a waiting transfer is cancelled
+        PendingTransfer storage transfer = pending[batchId];
+        if (transfer.active) {
+            emit TransferCancelledByRecall(batchId, transfer.from, transfer.to, msg.sender);
+            delete pending[batchId];
+        }
         emit BatchRecalled(batchId, reason);
     }
 
@@ -180,6 +211,7 @@ contract PharmaChain is AccessControl {
         require(b.exists, "Batch not found");
         require(b.manufacturer == msg.sender, "Not the batch manufacturer");
         require(b.status == BatchStatus.ACTIVE, "Batch recalled");
+        require(b.currentOwner == msg.sender, "Batch already transferred");
         require(serials.length > 0, "No serials given");
         require(serials.length <= MAX_SERIALS_PER_CALL, "Too many serials in one call");
         require(b.serialCount + serials.length <= b.quantity, "More serials than the batch quantity");
@@ -200,6 +232,7 @@ contract PharmaChain is AccessControl {
         require(b.exists, "Batch not found");
         require(b.currentOwner == msg.sender, "Not the owner");
         require(b.status == BatchStatus.ACTIVE, "Batch recalled");
+        require(!_isExpired(b.expiryDate), "Batch expired");
         require(!pending[batchId].active, "A transfer is already pending");
         require(to != msg.sender, "Cannot transfer to yourself");
 
@@ -228,6 +261,7 @@ contract PharmaChain is AccessControl {
         require(t.to == msg.sender, "Not the chosen receiver");
         Batch storage b = batches[batchId];
         require(b.status == BatchStatus.ACTIVE, "Batch recalled");
+        require(!_isExpired(b.expiryDate), "Batch expired");
         require(hasRole(t.toRole, msg.sender), "Receiver is no longer authorized");
         require(hasRole(t.fromRole, t.from), "Sender is no longer authorized");
 
@@ -236,6 +270,21 @@ contract PharmaChain is AccessControl {
         history[batchId].push(OwnershipRecord(from, msg.sender, uint64(block.timestamp)));
         delete pending[batchId];
         emit TransferConfirmed(batchId, from, msg.sender);
+    }
+
+    /// @notice Cancel an open proposal. Only its sender, receiver, or the administrator may cancel.
+    function cancelTransfer(string calldata batchId) external {
+        PendingTransfer storage t = pending[batchId];
+        require(t.active, "No pending transfer");
+        require(
+            msg.sender == t.from || msg.sender == t.to || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+            "Not authorized to cancel transfer"
+        );
+
+        address from = t.from;
+        address to = t.to;
+        delete pending[batchId];
+        emit TransferCancelled(batchId, from, to, msg.sender);
     }
 
     // ================================================== public verification (read)
@@ -253,7 +302,7 @@ contract PharmaChain is AccessControl {
         }
         Batch memory b = batches[batchId];
         if (b.status == BatchStatus.RECALLED) return (Verification.RECALLED, b);
-        if (block.timestamp >= uint256(b.expiryDate) + 1 days) return (Verification.EXPIRED, b);
+        if (_isExpired(b.expiryDate)) return (Verification.EXPIRED, b);
         return (Verification.ACTIVE, b);
     }
 
@@ -292,6 +341,10 @@ contract PharmaChain is AccessControl {
     function _validText(string memory s, uint256 maxLen) internal pure returns (bool) {
         uint256 len = bytes(s).length;
         return len > 0 && len <= maxLen;
+    }
+
+    function _isExpired(uint64 expiryDate) internal view returns (bool) {
+        return block.timestamp >= uint256(expiryDate) + 1 days;
     }
 
     /// Returns the actor role of an address (0 if none).

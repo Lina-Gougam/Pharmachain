@@ -12,7 +12,7 @@ Team of 4 (M1, M2, M3, M4). Written on Thursday 3 December 2026. **Deadline: Sun
 
 1. Project summary and scope
 2. Actors and roles
-3. The frozen rules (R1 to R14)
+3. The frozen rules (R1 to R17)
 4. Smart contract specification
 5. Verification results and the expiry rule
 6. Frontend specification
@@ -22,7 +22,7 @@ Team of 4 (M1, M2, M3, M4). Written on Thursday 3 December 2026. **Deadline: Sun
 10. Team organization (who builds what, in what order)
 11. Team working rules
 12. Code standards
-13. Test checklist (T1 to T14)
+13. Test checklist (T1 to T17)
 14. Security notes and honest limitations
 15. Report, README, slides and demo
 16. Schedule and fallback plan
@@ -119,26 +119,29 @@ Any other combination is rejected **inside the contract**. Hiding a button in Re
 
 ---
 
-## 3. The frozen rules (R1 to R14)
+## 3. The frozen rules (R1 to R17)
 
-These decisions are built into the starter code and the tests. **Changing one breaks someone else's work**, so a change needs all four members to agree (section 17).
+These decisions are built into the contract and tests. **Changing one breaks someone else's work**, so a change needs all four members to agree (section 17).
 
 | # | Rule | Decision |
 |---|---|---|
 | R1 | Ownership unit | The **whole batch**. No transfer of a single box or part of a batch. |
-| R2 | Transfers | Two steps. The owner **proposes** (nothing changes). Only the chosen receiver **confirms**. Only then the owner changes and a history record is added. |
+| R2 | Transfers | Two steps. The owner **proposes** (nothing changes). Only the chosen receiver **confirms**. Only then the owner changes and a history record is added. While pending, the original sender, chosen receiver, or administrator may cancel. |
 | R3 | Path | Manufacturer to distributor to pharmacy. The pharmacy is the end of the chain. The contract checks the receiver has the next role. |
-| R4 | Revoked roles (test T14) | At confirmation, **both** the receiver and the sender must still hold their role, otherwise the confirmation is rejected. If the receiver is revoked, the administrator must re-authorize the receiver before confirmation can succeed. If the sender is revoked, the administrator must re-authorize the sender before confirmation can succeed. A revoked owner also cannot propose a new transfer. There is **no cancel button** in this version (known limitation). |
-| R5 | Recall | Administrator only. Whole batch. A reason is required. It cannot be undone. It cancels a waiting transfer and blocks new transfers and new serials. |
+| R4 | Revoked roles (test T14) | At confirmation, **both** the receiver and the sender must still hold their role, otherwise the confirmation is rejected. If the receiver is revoked, the administrator must re-authorize the receiver before confirmation can succeed. If the sender is revoked, the administrator must re-authorize the sender before confirmation can succeed. Revoking an owner does not change batch ownership; that address cannot propose until the administrator restores its required role. The original sender, chosen receiver, or administrator may cancel a pending transfer, even if a participant has since lost their role. |
+| R5 | Recall | Administrator only. Whole batch. A reason is required. It cannot be undone. It cancels a waiting transfer, emits `TransferCancelledByRecall` for that proposal before `BatchRecalled`, and blocks new transfers and new serials. |
 | R6 | Stored vs calculated | Only `ACTIVE` and `RECALLED` are **stored** on the batch. `NOT_REGISTERED` and `EXPIRED` are **calculated** each time someone verifies. |
 | R7 | Order of the checks | Serial unknown: NOT_REGISTERED. Else batch recalled: RECALLED. Else expiry over: EXPIRED. Else ACTIVE. **Recall wins over expiry.** |
 | R8 | Dates (UTC everywhere) | A date is stored as 00:00:00 UTC of the printed date. See section 5.2. Never use local-time conversions. |
-| R9 | Serials | Format `batchId + "-" + 4 digits` (example `PCM500-2026-001-0007`). Generated in the browser. Sent in chunks of **at most 50** per transaction. Unique across all batches. The total never exceeds the batch quantity. |
-| R10 | Roles | **One role per address.** The administrator is the deployer (#0). Demo accounts: #1 manufacturer, #2 distributor, #3 pharmacy, #4 outsider. **Never authorize account #0 as an actor** (it is the administrator, and the app would show it as administrator). |
+| R9 | Serials | Format `batchId + "-" + 4 digits` (example `PCM500-2026-001-0007`). Generated in the browser. Sent in chunks of **at most 50** per transaction. Unique across all batches. The total never exceeds the batch quantity. The manufacturer cannot register more serials after the first transfer is confirmed. |
+| R10 | Roles | **One role per address.** The administrator is the deployer (#0). The contract rejects assigning an actor role to an administrator. Demo accounts: #1 manufacturer, #2 distributor, #3 pharmacy, #4 outsider. |
 | R11 | Versions | **Hardhat 2** for everybody (do not mix with Hardhat 3 instructions). ethers v6. Solidity 0.8.24. OpenZeppelin 5. Node.js 20 or 22 LTS. |
 | R12 | No extras | No real money, tokens or payments. No mainnet or public network. No backend or database. No features beyond this file. |
 | R13 | Public pages | The Verify page imports **only** `lib/read.js` and `lib/verify.js`. It must never touch `window.ethereum`, `contract.js` or the wallet context. It must work with MetaMask disabled. |
 | R14 | Pages never call ethers directly | Pages call the functions in `frontend/src/lib/` only. |
+| R15 | Transfer cancellation | The original sender, chosen receiver, or administrator may cancel an active pending transfer. Ownership does not change; the pending proposal is deleted and `TransferCancelled` is emitted. |
+| R16 | Expired transfers | A batch cannot be transferred after it becomes EXPIRED. Both proposal and confirmation use the verification expiry boundary: `block.timestamp >= expiryDate + 1 days`. |
+| R17 | Serial registration closes after transfer | The original manufacturer can register serials only while they remain the batch's current owner. After the first transfer is confirmed, no more serials can be added. |
 
 ---
 
@@ -206,13 +209,14 @@ The roles are saved at proposal time so the contract can check at confirmation t
 
 | Function | Who may call | What it does | Reverts with (exact message) |
 |---|---|---|---|
-| `authorizeActor(address, bytes32 role, string name)` | Administrator | Gives the role, saves the name, emits `ActorAuthorized`. | `AccessControlUnauthorizedAccount` (not admin); `Invalid address`; `Invalid role`; `Invalid name`; `Address already has a role` |
-| `revokeActor(address)` | Administrator | Removes the role, **deletes the stored name**, emits `ActorRevoked`. | `AccessControlUnauthorizedAccount`; `Address has no actor role` |
-| `registerBatch(batchId, medicineName, dosage, quantity, manufacturingDate, expiryDate)` | Manufacturer | Creates the batch: ACTIVE, owner = caller, first history record, emits `BatchRegistered`. | `AccessControlUnauthorizedAccount`; `Invalid batch ID`; `Batch ID already used`; `Invalid medicine name`; `Invalid dosage`; `Quantity must be above 0`; `Manufacturing date is in the future`; `Expiry must be after manufacturing` |
-| `registerSerials(batchId, string[] serials)` | Manufacturer **of that batch** | Registers 1 to 50 serials, emits `SerialsRegistered`. | `AccessControlUnauthorizedAccount`; `Batch not found`; `Not the batch manufacturer`; `Batch recalled`; `No serials given`; `Too many serials in one call`; `More serials than the batch quantity`; `Invalid serial`; `Serial already registered` |
-| `proposeTransfer(batchId, to)` | Current owner (manufacturer or distributor) | Stores a pending transfer. **Owner does not change.** Emits `TransferProposed`. | `Batch not found`; `Not the owner`; `Batch recalled`; `A transfer is already pending`; `Cannot transfer to yourself`; `This owner cannot transfer the batch`; `Receiver does not have the required role` |
-| `confirmTransfer(batchId)` | The chosen receiver | Both sides still authorized and batch ACTIVE: owner changes, history record added, pending deleted, emits `TransferConfirmed`. | `No pending transfer`; `Not the chosen receiver`; `Batch recalled`; `Receiver is no longer authorized`; `Sender is no longer authorized` |
-| `recallBatch(batchId, reason)` | Administrator | Status RECALLED, reason and time stored, **pending transfer deleted**, emits `BatchRecalled`. | `AccessControlUnauthorizedAccount`; `Batch not found`; `Batch already recalled`; `Recall reason required` |
+| `authorizeActor(address, bytes32 role, string name)` | Administrator | Gives the role, saves the name, emits `ActorAuthorized`. | `AccessControlUnauthorizedAccount` (not admin); `Invalid address`; `Administrator cannot be an actor`; `Invalid role`; `Invalid name`; `Address already has a role` |
+| `revokeActor(address)` | Administrator | Removes the role, **deletes the stored name**, emits `ActorRevoked`. Batch ownership remains assigned to the address; restore its required role to let it act as owner again. | `AccessControlUnauthorizedAccount`; `Address has no actor role` |
+| `registerBatch(batchId, medicineName, dosage, quantity, manufacturingDate, expiryDate)` | Manufacturer | Creates the batch: ACTIVE, owner = caller, first history record, emits `BatchRegistered`. Both dates must be Unix timestamps for UTC midnight. | `AccessControlUnauthorizedAccount`; `Invalid batch ID`; `Batch ID already used`; `Invalid medicine name`; `Invalid dosage`; `Quantity must be above 0`; `Dates must be UTC midnight`; `Manufacturing date is in the future`; `Expiry must be after manufacturing` |
+| `registerSerials(batchId, string[] serials)` | Manufacturer **of that batch** | Registers 1 to 50 serials before the first transfer is confirmed, emits `SerialsRegistered`. | `AccessControlUnauthorizedAccount`; `Batch not found`; `Not the batch manufacturer`; `Batch recalled`; `Batch already transferred`; `No serials given`; `Too many serials in one call`; `More serials than the batch quantity`; `Invalid serial`; `Serial already registered` |
+| `proposeTransfer(batchId, to)` | Current owner (manufacturer or distributor) | Stores a pending transfer for an ACTIVE, unexpired batch. **Owner does not change.** Emits `TransferProposed`. | `Batch not found`; `Not the owner`; `Batch recalled`; `Batch expired`; `A transfer is already pending`; `Cannot transfer to yourself`; `This owner cannot transfer the batch`; `Receiver does not have the required role` |
+| `confirmTransfer(batchId)` | The chosen receiver | Both sides still authorized and batch ACTIVE and unexpired: owner changes, history record added, pending deleted, emits `TransferConfirmed`. | `No pending transfer`; `Not the chosen receiver`; `Batch recalled`; `Batch expired`; `Receiver is no longer authorized`; `Sender is no longer authorized` |
+| `cancelTransfer(batchId)` | Original sender, chosen receiver, or administrator | Deletes the pending proposal, leaves ownership unchanged, emits `TransferCancelled`. | `No pending transfer`; `Not authorized to cancel transfer` |
+| `recallBatch(batchId, reason)` | Administrator | Status RECALLED, reason and time stored. If a transfer is pending, emits `TransferCancelledByRecall` and deletes it; then emits `BatchRecalled`. | `AccessControlUnauthorizedAccount`; `Batch not found`; `Batch already recalled`; `Recall reason required` |
 
 ### 4.4 Read functions (free, no wallet, no gas)
 
@@ -232,8 +236,11 @@ The roles are saved at proposal time so the contract can check at confirmation t
 
 ### 4.5 Events
 
-`ActorAuthorized`, `ActorRevoked`, `BatchRegistered`, `SerialsRegistered`, `TransferProposed`, `TransferConfirmed`, `BatchRecalled`.
+`ActorAuthorized`, `ActorRevoked`, `BatchRegistered`, `SerialsRegistered`, `TransferProposed`, `TransferConfirmed`, `TransferCancelled`, `TransferCancelledByRecall`, `BatchRecalled`.
+When a recall cancels a pending proposal, clients should clear that proposal on `TransferCancelledByRecall`; `BatchRecalled` is also emitted in the same transaction.
 **State** is data kept in the contract (costly to change, readable by anyone). An **event** is a log in the transaction receipt (cheaper, readable only off-chain). The frontend uses `ActorAuthorized` events to list actors.
+
+The inherited `grantRole`, `revokeRole`, and `renounceRole` entry points are disabled and revert with `RoleManagementMustUseActorFunctions`. Actor roles must be added or removed through `authorizeActor` and `revokeActor`, which maintain one-role-per-address and organization-name rules. The deployer remains the only administrator; role renunciation is not supported.
 
 ### 4.6 Rules checked by each function (validation list)
 
@@ -242,11 +249,12 @@ The roles are saved at proposal time so the contract can check at confirmation t
 | V1 | The caller holds the required role (or is the owner, the batch manufacturer, or the chosen receiver) | Every write |
 | V2 | Batch ID, medicine name and dosage not empty (at most 100 bytes). Batch ID not used before. Quantity above 0 | `registerBatch` |
 | V3 | Manufacturing date not in the future. Expiry after manufacturing. **A past expiry is allowed** so we can demo EXPIRED | `registerBatch` |
-| V4 | Serial not empty and unused anywhere. At most 50 per call. Total not above quantity. Batch ACTIVE. Caller is the batch manufacturer | `registerSerials` |
-| V5 | Caller is the owner. Batch ACTIVE. No open proposal. Receiver is not the caller and has the next role | `proposeTransfer` |
-| V6 | Caller is the chosen receiver. Receiver and sender still hold their roles. Batch ACTIVE | `confirmTransfer` |
+| V4 | Serial not empty and unused anywhere. At most 50 per call. Total not above quantity. Batch ACTIVE and not transferred. Caller is the batch manufacturer | `registerSerials` |
+| V5 | Caller is the owner. Batch ACTIVE and unexpired. No open proposal. Receiver is not the caller and has the next role | `proposeTransfer` |
+| V6 | Caller is the chosen receiver. Receiver and sender still hold their roles. Batch ACTIVE and unexpired | `confirmTransfer` |
 | V7 | Administrator only. Batch exists and is ACTIVE. Reason not empty (at most 300 bytes) | `recallBatch` |
-| V8 | Role must be manufacturer, distributor or pharmacy. Address not zero. Name not empty. Address has no role yet | `authorizeActor` |
+| V8 | Role must be manufacturer, distributor or pharmacy. Address not zero and not an administrator. Name not empty. Address has no role yet | `authorizeActor` |
+| V9 | A pending transfer exists. Caller is its sender, receiver, or administrator | `cancelTransfer` |
 
 ---
 
@@ -287,15 +295,15 @@ A QR code can be scanned many times legitimately (pharmacist, nurse, patient, st
 | Route | Page | Who | Contents |
 |---|---|---|---|
 | `/` | Home | Everyone | Short explanation, link to Verify, connect button, current role |
-| `/admin` | Admin | Administrator | Authorize form (address, role drop-down, name). Actor table with Revoke button. All batches table. Recall form (batch drop-down, required reason). Counters (total, active, recalled) |
-| `/manufacturer` | Manufacturer | Manufacturer | Register-batch form. Table of own batches. "Generate serials" button per batch. QR cards of the serials (download and print). Propose-transfer form with a distributor drop-down. "Waiting for confirmation" label |
-| `/distributor` | Distributor | Distributor | Incoming transfers with a Confirm button. "My stock" table. Propose-transfer form with a pharmacy drop-down. Ownership timeline |
-| `/pharmacy` | Pharmacy | Pharmacy | Incoming transfers with a Confirm button. "My stock" table. Ownership timeline |
+| `/admin` | Admin | Administrator | Authorize form (address, role drop-down, name). Actor table with Revoke button. All batches table, including a cancel action for pending transfers. Recall form (batch drop-down, required reason). Counters (total, active, recalled) |
+| `/manufacturer` | Manufacturer | Manufacturer | Register-batch form. Table of own batches. "Generate serials" button per batch before transfer. QR cards of the serials (download and print). Propose-transfer form with a distributor drop-down. "Waiting for confirmation" label and cancel action |
+| `/distributor` | Distributor | Distributor | Incoming transfers with Confirm and Cancel actions. "My stock" table. Propose-transfer form with a pharmacy drop-down. Pending outgoing transfer cancel action. Ownership timeline |
+| `/pharmacy` | Pharmacy | Pharmacy | Incoming transfers with Confirm and Cancel actions. "My stock" table. Ownership timeline |
 | `/verify` | Verify (public) | **Anyone, no wallet** | Serial text box and Check button. Scan tab (webcam). Coloured result card. Details and custody timeline. Reads `?serial=` from the URL |
 
 ### 6.2 Shared components
 
-`Layout` with navigation by role, `ConnectButton`, `NetworkBanner` ("Wrong network" with a switch button), `RequireRole` (shows a page only for the right role; comfort only), `BatchTable`, `StatusBadge` (green ACTIVE, red RECALLED), `Timeline`, form fields, message box, `QRCodeCard`, `QRPrintSheet`.
+`Layout` with navigation by role, `ConnectButton`, `NetworkBanner` ("Wrong network" with a switch button), `RequireRole` (shows a page only for the right role; comfort only), `BatchTable`, `StatusBadge` (green ACTIVE, red RECALLED), `Timeline`, `CancelTransferButton`, form fields, message box, `QRCodeCard`, `QRPrintSheet`.
 
 ### 6.3 The helper library (already written: use it, do not rewrite it)
 
@@ -306,7 +314,7 @@ A QR code can be scanned many times legitimately (pharmacist, nurse, patient, st
 | `listBatches()`, `getBatch(id)`, `getHistory(id)`, `getPendingTransfer(id)`, `listIncoming(address)`, `listActors()`, `getRole(address)` | Read data as plain JS objects (dates in seconds, status "ACTIVE" or "RECALLED") | `lib/read.js` |
 | `authorizeActor(address, "manufacturer", name)`, `revokeActor(address)`, `recallBatch(id, reason)` | Administrator transactions | `lib/contract.js` |
 | `registerBatch({batchId, medicineName, dosage, quantity, manufacturingDate, expiryDate})` with `"YYYY-MM-DD"` dates; `generateSerials(id, n)`; `registerSerials(id, serials, onProgress)` | Manufacturer transactions (serials go in chunks of 50, one MetaMask confirmation per chunk) | `lib/contract.js` |
-| `proposeTransfer(batchId, toAddress)`, `confirmTransfer(batchId)` | Two-step handover | `lib/contract.js` |
+| `proposeTransfer(batchId, toAddress)`, `confirmTransfer(batchId)`, `cancelTransfer(batchId)` | Two-step handover and cancellation by the sender, receiver, or administrator | `lib/contract.js` |
 | `verifySerialPublic(serial)` gives `{key, colour, title, message, serial, batch, history}`; `verifyUrl(serial)` | Public check (read only) and the link inside the QR code | `lib/verify.js` |
 | `toUnix`, `formatDate`, `formatDateTime`, `todayUtc` | UTC date helpers | `lib/dates.js` |
 | `friendlyError(e)` | Turns MetaMask, network and contract errors into readable text | `lib/errors.js` |
@@ -337,7 +345,7 @@ async function onRegister(form) {          // form dates look like "2028-10-01"
 
 ### 6.5 UI rules
 
-1. Validate forms **before** sending: nothing empty, quantity above 0, expiry after manufacturing, a valid address format.
+1. Validate forms **before** sending: nothing empty, quantity above 0, expiry after manufacturing, a valid address format. Do not offer transfer actions for expired batches or serial registration after transfer.
 2. **Disable buttons** while a transaction is waiting. Show a clear message after success or failure.
 3. After every finished transaction, **reload the data** (await the service function, then reload).
 4. Show dates with `formatDate` and `formatDateTime` only (UTC).
@@ -394,7 +402,7 @@ async function onRegister(form) {          // form dates look like "2028-10-01"
 |---|---|---|
 | Node.js | 20 or 22 LTS | Runs everything |
 | Hardhat | **2.x** (with `@nomicfoundation/hardhat-toolbox` 5) | Compiles, tests, runs the local chain, deploys |
-| Solidity | 0.8.24 | Contract language |
+| Solidity | 0.8.24, optimizer enabled (200 runs) | Contract language and bytecode optimization |
 | OpenZeppelin Contracts | 5.x | `AccessControl` (error `AccessControlUnauthorizedAccount`) |
 | ethers.js | 6.x | JavaScript to blockchain bridge (Provider = read, Signer = writes) |
 | React + Vite | current | Front-end (dev server http://localhost:5173) |
@@ -662,7 +670,7 @@ M1 coordinates the final formatting and merging, but is not responsible for writ
 
 ```bash
 npm install            # contract side (installs Hardhat 2 and OpenZeppelin)
-npm test               # must show 35 passing. If not, tell the team immediately.
+npm test               # must show 40 passing. If not, tell the team immediately.
 cd frontend
 npm install            # React side (after the Vite app exists)
 cp .env.example .env   # VITE_RPC_URL=http://127.0.0.1:8545
@@ -702,7 +710,7 @@ cd frontend && npm run dev     # http://localhost:5173
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 35 contract tests |
+| `npm test` | Runs the 40 contract tests |
 | `npm run coverage` | Coverage report (target 90%; the other guide reports 97% of lines for the starter) |
 | `npm run compile` | Compiles the contract |
 | `npm run deploy:local` / `npm run seed` | The two halves of `setup` |
@@ -715,7 +723,7 @@ cd frontend && npm run dev     # http://localhost:5173
 
 | Already done | Still to build |
 |---|---|
-| Contract + 35 tests + `deploy.js` + `seed.js` (M1's work) | Vite app, routes, layout, shared components |
+| Contract + 40 tests + `deploy.js` + `seed.js` (M1's work) | Vite app, routes, layout, shared components |
 | `read.js`, `contract.js`, `errors.js`, `WalletContext`, `useTransaction` (M3's helper layer) | Wallet banners (connect button, wrong network) |
 | `dates.js`, `verify.js` (M4's logic layer) | Admin, Manufacturer, Distributor, Pharmacy pages |
 | README draft | Verify page design, QR drawing, camera scanning |
@@ -729,7 +737,7 @@ Each member starts when the previous one has handed over a **working system**. N
 
 | Order | Member | Area | Starts with | Hands over when |
 |---|---|---|---|---|
-| 1 | **M1** | Contract and blockchain logic | The starter zip | `npm install` and `npm test` give 35 passing. `npm run chain` and `npm run setup` work. `docs/interface.md` is committed. M1 has read the whole contract and can explain it |
+| 1 | **M1** | Contract and blockchain logic | The starter zip | `npm install` and `npm test` give 40 passing. `npm run chain` and `npm run setup` work. `docs/interface.md` is committed. M1 has read the whole contract and can explain it |
 | 2 | **M3** | Integration: Vite app, wallet, transactions | M1's repository and a running seeded chain | App runs at localhost:5173 with routes. Connect button shows account and role. Wrong-network banner works. A temporary test page calls every service function against the seeded chain. Rejected signature shows a clear message |
 | 3 | **M2** | Frontend pages | M3's app, services and hooks | Admin, Manufacturer, Distributor and Pharmacy pages work with real transactions: authorize, register, serials, propose, confirm, recall, all through the screens |
 | 4 | **M4** | Verification, QR and testing | M2's layout and components, M3's read functions | Verify page shows all 4 results. QR cards and the scanner work. Full end-to-end run (T10 to T13) passes on a clean chain. Bug list closed |
@@ -739,7 +747,7 @@ Each member starts when the previous one has handed over a **working system**. N
 ### 10.3 Each member in detail
 
 #### M1: Smart contract and blockchain logic
-- **Does:** creates the GitHub repository and unzips the starter into it. Runs `npm install`, `npm test` (35 passing), `npm run chain` and `npm run setup`. Reads `PharmaChain.sol` top to bottom with the tables of section 4. Writes `docs/interface.md` (copy the tables of section 4, plus the result format and the revoked-actor rule R4). Runs `npm run coverage` and keeps a screenshot. After handover: reviews pull requests, answers questions about revert messages, fixes contract bugs fast.
+- **Does:** creates the GitHub repository and unzips the starter into it. Runs `npm install`, `npm test` (40 passing), `npm run chain` and `npm run setup`. Reads `PharmaChain.sol` top to bottom with the tables of section 4. Writes `docs/interface.md` (copy the tables of section 4, plus the result format and the revoked-actor rule R4). Runs `npm run coverage` and keeps a screenshot. After handover: reviews pull requests, answers questions about revert messages, fixes contract bugs fast.
 - **Deliverables:** green tests and coverage screenshot, `interface.md`, a working deploy and seed.
 - **Report section:** contract design, data model, roles table, lifecycle diagram, key decisions (batch-level ownership, two-step transfer, calculated expiry, R4), test and coverage results.
 - **Also:** drafts "Introduction and objectives" and "Our extensions". Formats the final report.
@@ -751,7 +759,7 @@ Each member starts when the previous one has handed over a **working system**. N
 - **Also:** drafts "System architecture".
 
 #### M2: Frontend and interfaces
-- **Does:** shared components (`BatchTable`, `StatusBadge`, `Timeline`, form fields, message box). The four role pages of section 6.1 with form validation. The propose-transfer drop-downs from `listActors()`. "Waiting for confirmation" label. A free slot in the Manufacturer page for the QR cards. Refresh after every transaction.
+- **Does:** shared components (`BatchTable`, `StatusBadge`, `Timeline`, `CancelTransferButton`, form fields, message box). The four role pages of section 6.1 with form validation. The propose-transfer drop-downs from `listActors()`. "Waiting for confirmation" label and cancellation actions for authorized pending-transfer parties. A free slot in the Manufacturer page for the QR cards. Refresh after every transaction.
 - **Deliverables:** all role pages, components, screen map.
 - **Report section:** screen map, screenshots of each dashboard and form, role-based menus, validation rules, why buttons are disabled while waiting.
 - **Also:** drafts "Why blockchain instead of a central database" and the first part of "Security, limitations and future work".
@@ -804,7 +812,7 @@ Each member starts when the previous one has handed over a **working system**. N
 
 ---
 
-## 13. Test checklist (T1 to T14)
+## 13. Test checklist (T1 to T17)
 
 "Hardhat" tests run with `npm test` (the starter already contains them). "UI manual" means a person tests in the browser. Fill the last column with pass or fail and keep screenshots for the report. **Tests prove the rules inside the contract**: a user can skip the web page and call the contract with a script, so hiding buttons is never enough.
 
@@ -818,12 +826,15 @@ Each member starts when the previous one has handed over a **working system**. N
 | T6 | Wrong receiver role (manufacturer straight to pharmacy) | Hardhat | Rejected | M1 | |
 | T7 | Only the chosen receiver confirms; owner unchanged before confirmation | Hardhat | Others rejected; owner changes only after confirm; history grows | M1 | |
 | T8 | Admin recalls; non-admin tries; second recall | Hardhat | Admin succeeds; others rejected; reason and time saved | M1 | |
-| T9 | Transfer of a recalled batch (propose and confirm) | Hardhat | Rejected | M1 | |
+| T9 | Transfer of a recalled batch; recall while a proposal is pending | Hardhat | Transfers rejected; pending proposal cleared with `TransferCancelledByRecall` and `BatchRecalled` events | M1 | |
 | T10 | Verify: registered, unknown, recalled, expired, and the expiry boundary (ACTIVE through 23:59:59 UTC of the expiry date, EXPIRED from 00:00:00 UTC the next day) | Hardhat + UI | ACTIVE, NOT_REGISTERED, RECALLED, EXPIRED; boundary exact | M1 + M4 | |
 | T11 | Public page works with no wallet (MetaMask disabled); recall warning and expired status are shown | UI manual | Right colour and message | M4 | |
 | T12 | Rejected signature, account change, disconnected wallet, wrong network | UI manual | Clear message, no crash | M3 | |
 | T13 | Full lifecycle with all roles on a clean chain; QR scan to verification | UI manual | Runs without console commands | M4 | |
 | T14 | Admin revokes the receiver or the sender while a transfer is pending, then the receiver confirms | Hardhat | Rejected in both cases, owner unchanged. If the receiver was revoked, the administrator re-authorizes the receiver and confirmation works again. If the sender was revoked, the administrator re-authorizes the sender and confirmation works again | M1 | |
+| T15 | Original sender, chosen receiver, and administrator cancel pending transfers; unrelated account tries | Hardhat | Each permitted party can cancel; unrelated caller and missing pending transfer are rejected; owner remains unchanged and event is emitted | M1 | |
+| T16 | Expired batch proposal and a pending transfer that reaches expiry before confirmation | Hardhat | Proposal and confirmation both rejected at the verification expiry boundary; the pending transfer can still be cancelled | M1 | |
+| T17 | Original manufacturer tries registering serials after confirmed handoff | Hardhat | Rejected; existing serials remain verifiable | M1 | |
 
 ### 13.1 End-to-end script (M4 leads, repeat until it is boring)
 
@@ -837,7 +848,7 @@ Each member starts when the previous one has handed over a **working system**. N
 8. Verify a made-up serial (grey) and the seeded expired batch (orange).
 9. Change account, disconnect the wallet, choose the wrong network, and check the messages.
 
-**Coverage target 90%.** Complete tests of access control come before the percentage: a project with 92% coverage and an untested restriction is worse than one with 85% and all restrictions tested.
+**Coverage target 90%.** Complete tests of access control come before the percentage: a project with 92% coverage and an untested restriction is worse than one with 85% and all restrictions tested. Role assignment must also reject the administrator as an actor, inherited role mutation entry points must not bypass `authorizeActor`/`revokeActor`, and both sender and receiver re-authorization paths in T14 must be covered.
 
 ---
 
@@ -845,7 +856,7 @@ Each member starts when the previous one has handed over a **working system**. N
 
 ### 14.1 Security notes (put them in the report)
 
-- Access control is **inside the contract** (tests T2, T5 to T9, T14). The UI only helps.
+- Access control is **inside the contract** (tests T2, T5 to T9, T14-T15). The UI only helps.
 - No payable functions and no token logic. Fake ETH only pays simulated gas.
 - No personal data on the blockchain.
 - Loops are bounded (50 serials per call) so a transaction cannot grow without limit.
@@ -858,8 +869,11 @@ Each member starts when the previous one has handed over a **working system**. N
 - A copied QR code on a fake box still shows a registered serial. Repeated scans prove nothing.
 - A dishonest manufacturer can register false data.
 - The blockchain cannot see the real medicine. We verify the digital record, not the box.
-- **No cancel button** for a wrong transfer proposal: a transfer proposed to the wrong receiver blocks the batch. In the demo you reset the chain.
+- A pending transfer can be cancelled only by its original sender, chosen receiver, or administrator. Once confirmed, it cannot be cancelled.
+- Expired batches cannot be proposed or confirmed for transfer. Their EXPIRED verification result remains available for the demo.
+- Serial registration is permanently closed after the first transfer is confirmed.
 - A **revoked sender blocks a transfer** until the administrator re-authorizes them.
+- Revoking the current owner's role does not move the batch to another address. The owner cannot initiate a transfer until restored with the required role. A proposal already pending when either participant is revoked remains pending but cannot be confirmed until both recorded roles are restored; it may still be cancelled by its sender, receiver, or administrator.
 - `revokeActor` deletes the stored organization name, so in old timelines a revoked actor appears as a short address (like `0x7099...79C8`) instead of a name. This is cosmetic.
 - `listActors()` reads past `ActorAuthorized` events (the contract has no actor list). It is fine for the demo.
 - `listIncoming()` loops over all batches. Fine with demo-sized data.
@@ -895,7 +909,7 @@ Four **individual sections** (about 1 to 2 pages each) and the **common sections
 | Security, limitations, future work | M2 + M3 | Section 14. Each member adds limits of their own area |
 | Conclusion | M4 | What was built and learned |
 
-**Starter text for "Our extensions".** Use case: a fictional supply chain (manufacturer AlphaPharma, distributor DistriMed, pharmacy SantePlus) for medicines such as Paracetamol 500 mg, with the regulator as administrator. Added beyond the starting idea: a serial number and QR code for every box; two-step transfer (propose then confirm) so nothing is pushed onto someone; whole-batch recall that shows a red warning on every serial; a calculated expiry result with an exact UTC rule; public verification without a wallet; revocation rules (R4) with test T14; a custody timeline; seed data with an active, a recalled and an expired batch.
+**Starter text for "Our extensions".** Use case: a fictional supply chain (manufacturer AlphaPharma, distributor DistriMed, pharmacy SantePlus) for medicines such as Paracetamol 500 mg, with the regulator as administrator. Added beyond the starting idea: a serial number and QR code for every box; two-step transfer (propose then confirm) with sender/receiver/admin cancellation; expired batches blocked from transfers; serial registration closed after handoff; whole-batch recall that shows a red warning on every serial; a calculated expiry result with an exact UTC rule; public verification without a wallet; revocation rules (R4) with test T14; a custody timeline; seed data with an active, a recalled and an expired batch.
 
 **Comparison table for "Why blockchain"**
 
@@ -950,11 +964,11 @@ Before every rehearsal: restart the node, `npm run setup`, clear MetaMask activi
 
 | When | Who | Goal | Working at the end |
 |---|---|---|---|
-| **Thu 3 Dec, tonight** | M1 (others install tools and set up MetaMask) | Repo created, starter unzipped, `npm install`, `npm test` (35 passing), `npm run chain`, `npm run setup`. Read the contract. Write `interface.md` | Everybody can pull the repo. Handover call to M3 |
+| **Thu 3 Dec, tonight** | M1 (others install tools and set up MetaMask) | Repo created, starter unzipped, `npm install`, `npm test` (40 passing), `npm run chain`, `npm run setup`. Read the contract. Write `interface.md` | Everybody can pull the repo. Handover call to M3 |
 | **Fri 4 Dec, morning** | M3 | Vite app, routes, layout, `WalletProvider`, connect button, wrong-network banner, Debug page | Every service works from the Debug page. Wallet situations handled. Handover to M2 and M4 |
-| **Fri 4 Dec, afternoon to Sat morning** | M2 and M4 in parallel (overlap rule) | M2: the four role pages with real transactions. M4: Verify page, QR cards, scanner | Whole story through the screens: authorize, register, serials, transfer twice, verify, recall |
+| **Fri 4 Dec, afternoon to Sat morning** | M2 and M4 in parallel (overlap rule) | M2: the four role pages with real transactions and pending-transfer cancellation. M4: Verify page, QR cards, scanner | Whole story through the screens: authorize, register, serials, transfer/cancel, verify, recall |
 | **Sat 5 Dec, morning** | All four, same room or call | Reset the chain, run the full story once on one screen. Every problem goes into the bug list with its owner. Cross-testing: M1 tests M2's screens, M2 tests M4's Verify page, M4 tests M3's wallet handling, M3 tests the contract through the UI. **Feature freeze at the end of the morning** | No critical bug open. Screenshots collected |
-| **Sat 5 Dec, afternoon** | All four | Test checklist T1 to T14 filled. Report sections merged. README tested by someone else on a fresh clone. Slides (max 8). Rehearse twice with a timer. Backup video. Tag `v1.0` | Submission-ready |
+| **Sat 5 Dec, afternoon** | All four | Test checklist T1 to T17 filled. Report sections merged. README tested by someone else on a fresh clone. Slides (max 8). Rehearse twice with a timer. Backup video. Tag `v1.0` | Submission-ready |
 | **Sun 6 Dec** | All four | Last check of the repository, README, report PDF and slides. **Submit** by the method confirmed with the instructor and keep the proof (screenshot or sent email). **No new code today** | Submitted. Confirm the deadline time with the instructors |
 
 ### 16.1 If you fall behind, cut in this order
@@ -964,23 +978,22 @@ Before every rehearsal: restart the node, `npm run setup`, clear MetaMask activi
 3. The QR print sheet
 4. Dashboard counters
 5. Visual polish
-6. Coverage-report polish and extra non-critical coverage. Coverage must remain at least 90%, as required in section 18; never cut critical or access-control tests (including T14)
+6. Coverage-report polish and extra non-critical coverage. Coverage must remain at least 90%, as required in section 18; never cut critical or access-control tests (including T14-T17)
 
 ### 16.2 Never cut
 
-Roles, batch and serials, two-step transfers, recall, public verification without a wallet, the access-control tests (including T14), the README and the report.
+Roles, batch and serials, two-step transfers and cancellation, expired-transfer restrictions, public verification without a wallet, the access-control tests (including T14-T17), the README and the report.
 
 ---
 
 ## 17. Change control and open decisions
 
-**To change any frozen rule (R1 to R14), the contract, the tests or a library function used by others:** tell the group, all four agree, update this file and `docs/interface.md`, then notify the owners.
+**To change any frozen rule (R1 to R17), the contract, the tests or a library function used by others:** tell the group, all four agree, update this file and `docs/interface.md`, then notify the owners.
 
 **Open decisions the team should settle on day one** (write the answer here):
 
 | Question | Options | Decision |
 |---|---|---|
-| Add a small `cancelTransfer` so a wrong receiver does not block a batch? | No (keep R12 and reset the chain in the demo) / Yes (needs contract, tests and UI changes) | |
 | Is using a starter codebase allowed? | Ask the instructors | |
 | How and where do we submit, and by what time on 6 December? | Ask the instructors | |
 | Is the group and topic recorded in the instructors' sheet? | Confirm | |
@@ -991,7 +1004,7 @@ Roles, batch and serials, two-step transfers, recall, public verification withou
 ## 18. Final checklist
 
 - [ ] A fresh clone follows the README and runs from zero.
-- [ ] `npm test` is all green (35 passing), coverage 90% or more, T14 present.
+- [ ] `npm test` is all green (40 passing), coverage 90% or more, T14-T17 present.
 - [ ] The full demo works twice in a row in 8 minutes or less.
 - [ ] All four verification results work, with and without a wallet.
 - [ ] The Verify page works with MetaMask disabled.
