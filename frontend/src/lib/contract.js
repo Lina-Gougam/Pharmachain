@@ -58,3 +58,4 @@ export async function registerSerials(batchId, serials, onProgress) {
 // ---- manufacturer and distributor (current owner) / receiver
 export const proposeTransfer = (batchId, to) => send((c) => c.proposeTransfer(batchId, to));
 export const confirmTransfer = (batchId) => send((c) => c.confirmTransfer(batchId));
+export const cancelTransfer = (batchId) => send((c) => c.cancelTransfer(batchId));

@@ -66,6 +66,20 @@ describe("PharmaChain", function () {
       expect(await c.getRole(admin.address)).to.equal(1);
     });
 
+    it("blocks inherited role methods from bypassing actor management", async function () {
+      const { c, manufacturer } = await loadFixture(actorsFixture);
+      await expect(c.grantRole(DISTRIBUTOR_ROLE, manufacturer.address))
+        .to.be.revertedWithCustomError(c, "RoleManagementMustUseActorFunctions");
+      await expect(c.revokeRole(MANUFACTURER_ROLE, manufacturer.address))
+        .to.be.revertedWithCustomError(c, "RoleManagementMustUseActorFunctions");
+      await expect(c.connect(manufacturer).renounceRole(MANUFACTURER_ROLE, manufacturer.address))
+        .to.be.revertedWithCustomError(c, "RoleManagementMustUseActorFunctions");
+
+      expect(await c.hasRole(MANUFACTURER_ROLE, manufacturer.address)).to.equal(true);
+      expect(await c.hasRole(DISTRIBUTOR_ROLE, manufacturer.address)).to.equal(false);
+      expect(await c.actorName(manufacturer.address)).to.equal("AlphaPharma");
+    });
+
     it("non-admin cannot authorize or revoke", async function () {
       const { c, outsider, manufacturer } = await loadFixture(actorsFixture);
       await expect(c.connect(outsider).authorizeActor(outsider.address, PHARMACY_ROLE, "Evil"))
@@ -75,10 +89,12 @@ describe("PharmaChain", function () {
     });
 
     it("rejects invalid role, zero address, empty name and a second role", async function () {
-      const { c, outsider, manufacturer } = await loadFixture(actorsFixture);
+      const { c, admin, outsider, manufacturer } = await loadFixture(actorsFixture);
       const ADMIN = await c.DEFAULT_ADMIN_ROLE();
       await expect(c.authorizeActor(outsider.address, ADMIN, "X")).to.be.revertedWith("Invalid role");
       await expect(c.authorizeActor(ethers.ZeroAddress, PHARMACY_ROLE, "X")).to.be.revertedWith("Invalid address");
+      await expect(c.authorizeActor(admin.address, MANUFACTURER_ROLE, "Regulator"))
+        .to.be.revertedWith("Administrator cannot be an actor");
       await expect(c.authorizeActor(outsider.address, PHARMACY_ROLE, "")).to.be.revertedWith("Invalid name");
       await expect(c.authorizeActor(manufacturer.address, PHARMACY_ROLE, "X"))
         .to.be.revertedWith("Address already has a role");
@@ -155,6 +171,10 @@ describe("PharmaChain", function () {
       await expect(m.registerBatch("B1", "", "5 mg", 5, mfg, exp)).to.be.revertedWith("Invalid medicine name");
       await expect(m.registerBatch("B1", "P", "", 5, mfg, exp)).to.be.revertedWith("Invalid dosage");
       await expect(m.registerBatch("B1", "P", "5 mg", 0, mfg, exp)).to.be.revertedWith("Quantity must be above 0");
+      await expect(m.registerBatch("B1", "P", "5 mg", 5, mfg + 1, exp))
+        .to.be.revertedWith("Dates must be UTC midnight");
+      await expect(m.registerBatch("B1", "P", "5 mg", 5, mfg, exp + 1))
+        .to.be.revertedWith("Dates must be UTC midnight");
       await expect(m.registerBatch("B1", "P", "5 mg", 5, mfg, mfg)).to.be.revertedWith("Expiry must be after manufacturing");
       await expect(m.registerBatch("B1", "P", "5 mg", 5, mfg, mfg - DAY)).to.be.revertedWith("Expiry must be after manufacturing");
       await expect(m.registerBatch("B1", "P", "5 mg", 5, today + 10 * DAY, today + 20 * DAY))
@@ -174,6 +194,12 @@ describe("PharmaChain", function () {
       await c.authorizeActor(manufacturer2.address, MANUFACTURER_ROLE, "BetaLabs");
       await expect(c.connect(manufacturer2).registerSerials(BATCH, ["Z"]))
         .to.be.revertedWith("Not the batch manufacturer");
+    });
+
+    it("original manufacturer cannot add serials after the batch is transferred", async function () {
+      const { c, manufacturer } = await loadFixture(atDistributorFixture);
+      await expect(c.connect(manufacturer).registerSerials(BATCH, [`${BATCH}-0021`]))
+        .to.be.revertedWith("Batch already transferred");
     });
 
     it("T4 at most 50 serials per call and never more than the quantity", async function () {
@@ -254,6 +280,72 @@ describe("PharmaChain", function () {
       await expect(c.connect(distributor).confirmTransfer(BATCH)).to.be.revertedWith("No pending transfer");
     });
 
+    it("sender and chosen receiver can cancel pending transfers, including after revocation", async function () {
+      const { c, manufacturer, distributor } = await loadFixture(batchFixture);
+      await c.connect(manufacturer).proposeTransfer(BATCH, distributor.address);
+      await expect(c.connect(distributor).cancelTransfer(BATCH))
+        .to.emit(c, "TransferCancelled")
+        .withArgs(BATCH, manufacturer.address, distributor.address, distributor.address);
+      expect((await c.getPendingTransfer(BATCH)).active).to.equal(false);
+      expect((await c.getBatch(BATCH)).currentOwner).to.equal(manufacturer.address);
+
+      await c.connect(manufacturer).proposeTransfer(BATCH, distributor.address);
+      await expect(c.connect(manufacturer).cancelTransfer(BATCH))
+        .to.emit(c, "TransferCancelled")
+        .withArgs(BATCH, manufacturer.address, distributor.address, manufacturer.address);
+      expect((await c.getPendingTransfer(BATCH)).active).to.equal(false);
+      await expect(c.connect(manufacturer).cancelTransfer(BATCH)).to.be.revertedWith("No pending transfer");
+
+      await c.connect(manufacturer).proposeTransfer(BATCH, distributor.address);
+      await c.revokeActor(distributor.address);
+      await c.connect(distributor).cancelTransfer(BATCH);
+      expect((await c.getPendingTransfer(BATCH)).active).to.equal(false);
+    });
+
+    it("administrator can cancel a pending transfer, but unrelated accounts cannot", async function () {
+      const { c, admin, manufacturer, distributor, outsider } = await loadFixture(batchFixture);
+      await c.connect(manufacturer).proposeTransfer(BATCH, distributor.address);
+      await expect(c.connect(outsider).cancelTransfer(BATCH))
+        .to.be.revertedWith("Not authorized to cancel transfer");
+      await expect(c.connect(admin).cancelTransfer(BATCH))
+        .to.emit(c, "TransferCancelled")
+        .withArgs(BATCH, manufacturer.address, distributor.address, admin.address);
+      expect((await c.getPendingTransfer(BATCH)).active).to.equal(false);
+      expect((await c.getBatch(BATCH)).currentOwner).to.equal(manufacturer.address);
+    });
+
+    it("expired batches cannot start or complete transfers", async function () {
+      const { c, admin, today, manufacturer, distributor } = await loadFixture(actorsFixture);
+      const expiredAt = today - DAY;
+      await c.connect(manufacturer).registerBatch(
+        "OLD-TRANSFER",
+        "Paracetamol",
+        "500 mg",
+        1,
+        expiredAt - 30 * DAY,
+        expiredAt
+      );
+      await expect(c.connect(manufacturer).proposeTransfer("OLD-TRANSFER", distributor.address))
+        .to.be.revertedWith("Batch expired");
+
+      const futureExpiry = today + 2 * DAY;
+      await c.connect(manufacturer).registerBatch(
+        "EXPIRING-TRANSFER",
+        "Paracetamol",
+        "500 mg",
+        1,
+        today - 30 * DAY,
+        futureExpiry
+      );
+      await c.connect(manufacturer).proposeTransfer("EXPIRING-TRANSFER", distributor.address);
+      await time.increaseTo(futureExpiry + DAY);
+      await expect(c.connect(distributor).confirmTransfer("EXPIRING-TRANSFER"))
+        .to.be.revertedWith("Batch expired");
+      expect((await c.getPendingTransfer("EXPIRING-TRANSFER")).active).to.equal(true);
+      await c.connect(admin).cancelTransfer("EXPIRING-TRANSFER");
+      expect((await c.getPendingTransfer("EXPIRING-TRANSFER")).active).to.equal(false);
+    });
+
     it("full chain manufacturer -> distributor -> pharmacy builds a 3-record history", async function () {
       const { c, distributor, pharmacy } = await loadFixture(atDistributorFixture);
       await c.connect(distributor).proposeTransfer(BATCH, pharmacy.address);
@@ -273,8 +365,9 @@ describe("PharmaChain", function () {
   describe("T8-T9 Recall", function () {
     it("T8 admin recalls: status, reason, time, event", async function () {
       const { c, admin } = await loadFixture(batchFixture);
-      await expect(c.connect(admin).recallBatch(BATCH, "Contamination found"))
-        .to.emit(c, "BatchRecalled").withArgs(BATCH, "Contamination found");
+      const recallTx = await c.connect(admin).recallBatch(BATCH, "Contamination found");
+      await expect(recallTx).to.emit(c, "BatchRecalled").withArgs(BATCH, "Contamination found");
+      await expect(recallTx).not.to.emit(c, "TransferCancelledByRecall");
       const b = await c.getBatch(BATCH);
       expect(b.status).to.equal(1); // RECALLED
       expect(b.recallReason).to.equal("Contamination found");
@@ -302,7 +395,11 @@ describe("PharmaChain", function () {
     it("T9 recall cancels a waiting transfer, so confirm fails", async function () {
       const { c, admin, manufacturer, distributor } = await loadFixture(batchFixture);
       await c.connect(manufacturer).proposeTransfer(BATCH, distributor.address);
-      await c.connect(admin).recallBatch(BATCH, "Defect");
+      const recallTx = await c.connect(admin).recallBatch(BATCH, "Defect");
+      await expect(recallTx)
+        .to.emit(c, "TransferCancelledByRecall")
+        .withArgs(BATCH, manufacturer.address, distributor.address, admin.address);
+      await expect(recallTx).to.emit(c, "BatchRecalled").withArgs(BATCH, "Defect");
       expect((await c.getPendingTransfer(BATCH)).active).to.equal(false);
       await expect(c.connect(distributor).confirmTransfer(BATCH)).to.be.revertedWith("No pending transfer");
       expect((await c.getBatch(BATCH)).currentOwner).to.equal(manufacturer.address);
@@ -379,13 +476,17 @@ describe("PharmaChain", function () {
   });
 
   describe("T14 Roles revoked while a transfer is pending", function () {
-    it("receiver revoked before confirming -> confirm rejected, owner unchanged", async function () {
+    it("receiver revoked before confirming -> re-authorizing receiver lets transfer complete", async function () {
       const { c, manufacturer, distributor } = await loadFixture(batchFixture);
       await c.connect(manufacturer).proposeTransfer(BATCH, distributor.address);
       await c.revokeActor(distributor.address);
       await expect(c.connect(distributor).confirmTransfer(BATCH))
         .to.be.revertedWith("Receiver is no longer authorized");
       expect((await c.getBatch(BATCH)).currentOwner).to.equal(manufacturer.address);
+      await c.authorizeActor(distributor.address, DISTRIBUTOR_ROLE, "DistriMed");
+      await c.connect(distributor).confirmTransfer(BATCH);
+      expect((await c.getBatch(BATCH)).currentOwner).to.equal(distributor.address);
+      expect((await c.getPendingTransfer(BATCH)).active).to.equal(false);
     });
 
     it("sender revoked before confirming -> confirm rejected (team rule); works again after re-authorizing", async function () {
@@ -402,8 +503,13 @@ describe("PharmaChain", function () {
     it("a revoked sender cannot start a new proposal", async function () {
       const { c, manufacturer, distributor } = await loadFixture(batchFixture);
       await c.revokeActor(manufacturer.address);
+      expect((await c.getBatch(BATCH)).currentOwner).to.equal(manufacturer.address);
       await expect(c.connect(manufacturer).proposeTransfer(BATCH, distributor.address))
         .to.be.revertedWith("This owner cannot transfer the batch");
+      await c.authorizeActor(manufacturer.address, MANUFACTURER_ROLE, "AlphaPharma");
+      await expect(c.connect(manufacturer).proposeTransfer(BATCH, distributor.address))
+        .to.emit(c, "TransferProposed")
+        .withArgs(BATCH, manufacturer.address, distributor.address);
     });
   });
 });

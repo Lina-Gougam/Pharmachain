@@ -11,6 +11,7 @@ Examples include:
 - `BatchTable`
 - `StatusBadge`
 - `Timeline`
+- `CancelTransferButton`
 - QR components
 
 Use one component per PascalCase `.jsx` file.
