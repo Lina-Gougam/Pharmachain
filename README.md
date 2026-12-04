@@ -15,7 +15,7 @@ cd frontend && npm install  # React side (after the Vite app exists, see the gui
 
 ## 2. Test the contract
 ```bash
-npm test                    # 35 tests, must be all green
+npm test                    # 40 tests, must be all green
 npm run coverage            # coverage report
 ```
 
